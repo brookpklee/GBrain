@@ -7,6 +7,15 @@ import { importFile, importImageFile, isImageFilePath } from '../core/import-fil
 import { loadConfig, gbrainPath } from '../core/config.ts';
 import { createProgress } from '../core/progress.ts';
 import { getCliOptions, cliOptsToProgressOptions } from '../core/cli-options.ts';
+import { isSyncable } from '../core/sync.ts';
+
+// Issue #767 fix: shared constant for the import-time per-file size cap.
+// The legacy collectMarkdownFiles walker did not enforce this (it was a
+// post-hoc check inside importFile). collectFilesByStrategy enforces it
+// up front to avoid loading multi-megabyte source files into memory only
+// to bounce them at import time. Stays in sync with MAX_FILE_SIZE in
+// src/core/import-file.ts.
+const MAX_IMPORT_FILE_SIZE = 5_000_000;
 
 function defaultWorkers(): number {
   const cpuCount = cpus().length;
@@ -34,6 +43,33 @@ export async function runImport(engine: BrainEngine, args: string[], opts: { com
   const jsonOutput = args.includes('--json');
   const workersIdx = args.indexOf('--workers');
   const workersArg = workersIdx !== -1 ? args[workersIdx + 1] : null;
+  // Issue #767 fix: --strategy <markdown|code|auto> selects which file types
+  // are walked. Without this, full-sync via performFullSync silently does
+  // markdown-only even when strategy=code is requested, which means a fresh
+  // code source registers but no code pages are ever created.
+  //
+  // Accept both space-separated (`--strategy code`) and equals-separated
+  // (`--strategy=code`) forms — anything less and a user typing the equals
+  // form silently falls through to markdown, exactly the silent-drop the
+  // patch is meant to fix.
+  let strategyRaw: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--strategy') {
+      strategyRaw = args[i + 1];
+      break;
+    }
+    if (a && a.startsWith('--strategy=')) {
+      strategyRaw = a.slice('--strategy='.length);
+      break;
+    }
+  }
+  const strategyArg = strategyRaw ?? 'markdown';
+  if (!['markdown', 'code', 'auto'].includes(strategyArg)) {
+    console.error(`Invalid --strategy ${strategyArg}; expected markdown|code|auto`);
+    process.exit(1);
+  }
+  const strategy = strategyArg as 'markdown' | 'code' | 'auto';
   // v0.22.13 (PR #490 Q2): shared parseWorkers helper rejects bad input
   // (--workers 0, -3, "foo") with a loud error instead of silently falling
   // through to 1. Mirrors sync.ts's flag handling.
@@ -45,20 +81,47 @@ export async function runImport(engine: BrainEngine, args: string[], opts: { com
     console.error(e instanceof Error ? e.message : String(e));
     process.exit(1);
   }
-  // Find dir: first non-flag arg that isn't a value for --workers
+  // Find dir: first non-flag arg that isn't a value for --workers / --strategy.
+  // Equals-separated flags (`--strategy=code`) are themselves `--`-prefixed so
+  // they're filtered automatically; only space-separated values need the index
+  // skip-set.
   const flagValues = new Set<number>();
   if (workersIdx !== -1) flagValues.add(workersIdx + 1);
+  const spaceStrategyIdx = args.indexOf('--strategy');
+  if (spaceStrategyIdx !== -1) flagValues.add(spaceStrategyIdx + 1);
   const dirArg = args.find((a, i) => !a.startsWith('--') && !flagValues.has(i));
 
   if (!dirArg) {
-    console.error('Usage: gbrain import <dir> [--no-embed] [--workers N] [--fresh] [--json]');
+    console.error('Usage: gbrain import <dir> [--no-embed] [--workers N] [--fresh] [--json] [--strategy markdown|code|auto]');
     process.exit(1);
   }
   const dir: string = dirArg;  // narrowed; survives closure capture
 
-  // Collect all .md files
-  const allFiles = collectMarkdownFiles(dir);
-  console.log(`Found ${allFiles.length} markdown files`);
+  // Collect all syncable files for the requested strategy.
+  //   - markdown: legacy collectMarkdownFiles (preserves backward compat for
+  //     callers that just want every .md/.mdx + multimodal images, including
+  //     brain-convention files like README.md / index.md / ops/** that
+  //     isSyncable would strip).
+  //   - code: collectFilesByStrategy with the code allowlist (.ts, .py, .java,
+  //     .c, etc. — see CODE_EXTENSIONS in src/core/sync.ts).
+  //   - auto: union of markdown + code so callers get strict superset
+  //     coverage. Without the union, brain-convention files (README.md, etc.)
+  //     would silently disappear when migrating from `markdown` to `auto`,
+  //     which is the same class of silent-drop bug this patch is fixing.
+  let allFiles: string[];
+  if (strategy === 'markdown') {
+    allFiles = collectMarkdownFiles(dir);
+  } else if (strategy === 'code') {
+    allFiles = collectFilesByStrategy(dir, 'code');
+  } else {
+    const md = collectMarkdownFiles(dir);
+    const code = collectFilesByStrategy(dir, 'code');
+    // Dedup: collectMarkdownFiles already excludes code files, but be
+    // defensive in case future filter changes blur the boundary.
+    allFiles = Array.from(new Set([...md, ...code])).sort();
+  }
+  const fileLabel = strategy === 'markdown' ? 'markdown' : strategy === 'code' ? 'code' : 'syncable';
+  console.log(`Found ${allFiles.length} ${fileLabel} files`);
 
   // Resume from checkpoint if available
   const checkpointPath = gbrainPath('import-checkpoint.json');
@@ -339,6 +402,63 @@ export function collectMarkdownFiles(dir: string): string[] {
   }
 
   const multimodalEnabled = process.env.GBRAIN_EMBEDDING_MULTIMODAL === 'true';
+  walk(dir);
+  return files.sort();
+}
+
+/**
+ * Issue #767 fix: strategy-aware companion to collectMarkdownFiles. Walks the
+ * tree and returns absolute paths for files allowed by the given strategy
+ * (`code` or `auto`). Mirrors collectMarkdownFiles for symlink + hidden +
+ * node_modules safety, then routes the include filter through `isSyncable`
+ * so this function and the incremental `walkSyncableFiles` use the same
+ * inclusion logic.
+ *
+ * Note: callers asking for the user-facing `auto` strategy in `runImport`
+ * use a UNION of `collectMarkdownFiles(dir)` + `collectFilesByStrategy(dir,
+ * 'code')`. This function on its own with `strategy='auto'` returns
+ * isSyncable's auto set, which is *not* a strict superset of
+ * collectMarkdownFiles (it strips brain-convention files like README.md,
+ * index.md, ops/**). Callers who want the union should compose the two.
+ */
+export function collectFilesByStrategy(dir: string, strategy: 'code' | 'auto'): string[] {
+  const files: string[] = [];
+
+  function walk(d: string) {
+    let entries: string[];
+    try {
+      entries = readdirSync(d);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.startsWith('.')) continue;
+      if (entry === 'node_modules') continue;
+
+      const full = join(d, entry);
+      let stat;
+      try {
+        stat = lstatSync(full);
+      } catch {
+        console.warn(`[gbrain import] Skipping unreadable path: ${full}`);
+        continue;
+      }
+      if (stat.isSymbolicLink()) {
+        console.warn(`[gbrain import] Skipping symlink: ${full}`);
+        continue;
+      }
+      if (stat.isDirectory()) {
+        walk(full);
+      } else if (stat.isFile()) {
+        if (stat.size > MAX_IMPORT_FILE_SIZE) continue;
+        const rel = relative(dir, full);
+        if (isSyncable(rel, { strategy })) {
+          files.push(full);
+        }
+      }
+    }
+  }
+
   walk(dir);
   return files.sort();
 }
